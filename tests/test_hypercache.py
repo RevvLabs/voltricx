@@ -199,3 +199,45 @@ def test_hypercache_put_skips_non_playable():
     obj = MagicMock(spec=[])  # no 'encoded' attribute
     hc.put_query("q", [obj])
     assert hc.get_query("q") is None
+
+
+def _make_playlist(n=3):
+    from voltricx.typings.track import Playlist
+
+    info = {
+        "identifier": "id",
+        "isSeekable": True,
+        "author": "a",
+        "length": 1000,
+        "isStream": False,
+        "position": 0,
+        "title": "t",
+        "sourceName": "spotify",
+    }
+    tracks = [{"encoded": f"enc{i}", "info": {**info, "identifier": f"id{i}"}} for i in range(n)]
+    return Playlist(
+        info={"name": "My Playlist", "selectedTrack": -1},
+        pluginInfo={"type": "playlist"},
+        tracks=tracks,
+    )
+
+
+def test_hypercache_playlist_round_trip_keeps_playlist():
+    """A cached playlist must come back as a Playlist with all tracks, not a bare list."""
+    from voltricx.typings.track import Playlist
+
+    hc = HyperCache()
+    hc.put_query("https://open.spotify.com/playlist/x", _make_playlist(5))
+    result = hc.get_query("https://open.spotify.com/playlist/x")
+    assert isinstance(result, Playlist)
+    assert result.name == "My Playlist"
+    assert len(result.tracks) == 5
+    assert hc.get_stats() == {"l1_queries": 1, "l2_tracks": 5}
+
+
+def test_hypercache_playlist_meta_pruned_on_eviction():
+    hc = HyperCache(query_capacity=1)
+    hc.put_query("pl", _make_playlist(2))
+    hc.put_query("other", [_make_playable("x", "X")])
+    assert "pl" not in hc._playlists
+    assert isinstance(hc.get_query("other"), list)

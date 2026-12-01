@@ -26,6 +26,7 @@ from collections.abc import Hashable
 from typing import Any, Union
 
 from .typings.common import HyperCacheConfig
+from .typings.track import Playlist
 
 
 class BaseCache[T]:
@@ -142,9 +143,20 @@ class HyperCache:
             decay_factor=decay_factor,
             decay_threshold=decay_threshold,
         )
+        # Playlist metadata (name, pluginInfo, ...) for queries that resolved to a
+        # playlist, stored without tracks. Keyed by query; kept in sync with L1.
+        self._playlists: dict[str, Playlist] = {}
 
-    def get_query(self, query: str) -> list[Any] | None:
-        """Get tracks for a query, hydrating from L2."""
+    def _prune_playlists(self) -> None:
+        """Drop playlist metadata whose query is no longer in L1."""
+        for key in [k for k in self._playlists if k not in self.l1]:
+            del self._playlists[key]
+
+    def get_query(self, query: str) -> list[Any] | Playlist | None:
+        """Get tracks for a query, hydrating from L2.
+
+        Returns a ``Playlist`` if the query originally resolved to one.
+        """
         track_ids = self.l1.get(query)
         if not track_ids:
             return None
@@ -158,10 +170,20 @@ class HyperCache:
                 # If a track is missing from L2, the entire query cache result is stale-ish
                 # or we just return what we have. Most robust is to return None and re-fetch.
                 return None
+
+        playlist = self._playlists.get(query)
+        if playlist is not None:
+            return playlist.model_copy(update={"tracks": tracks})
         return tracks
 
-    def put_query(self, query: str, tracks: list[Any]) -> None:
+    def put_query(self, query: str, result: list[Any] | Playlist) -> None:
         """Store query results and update track registry."""
+        if isinstance(result, Playlist):
+            tracks: list[Any] = result.tracks
+            playlist_meta: Playlist | None = result.model_copy(update={"tracks": []})
+        else:
+            tracks = result
+            playlist_meta = None
 
         track_ids = []
         for track in tracks:
@@ -176,6 +198,11 @@ class HyperCache:
 
         if track_ids:
             self.l1.put(query, track_ids)
+            if playlist_meta is not None:
+                self._playlists[query] = playlist_meta
+            else:
+                self._playlists.pop(query, None)
+            self._prune_playlists()
 
     def get_stats(self) -> dict[str, int]:
         """Return current cache sizes for verification."""
@@ -238,6 +265,7 @@ class HyperCache:
             for k, v in self.l1._data.items():
                 new_l1.put(k, v)
             self.l1 = new_l1
+            self._prune_playlists()
 
         # Capture current L2 settings if not provided
         df = decay_factor if decay_factor is not None else self.l2.decay_factor
