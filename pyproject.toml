@@ -64,6 +64,8 @@ per-file-ignores = { "voltricx/__init__.py" = ["F401"], "voltricx/typings/__init
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+# Ruff >=0.17 formats code blocks in Markdown; docs snippets are kept as written.
+exclude = ["*.md"]
 
 [tool.setuptools_scm]
 version_file = "voltricx/_version.py"
