@@ -333,8 +333,7 @@ class Pool:
     def _populate_cache(cls, query: str, result: list[Playable] | Playlist) -> None:
         """Store tracks in cache if caching is enabled."""
         if cls.__cache and result:
-            cache_data = result if isinstance(result, list) else result.tracks
-            cls.__cache.put_query(query, cache_data)
+            cls.__cache.put_query(query, result)
 
     @classmethod
     async def fetch_tracks(
