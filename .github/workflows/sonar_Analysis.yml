@@ -42,13 +42,8 @@ jobs:
           uv pip install --system -e ".[dev]"
       - name: Run tests with coverage
         run: pytest --cov=voltricx --cov-report=xml --cov-report=term-missing
+      # SonarQube Cloud detects PR key/branch/base from the GitHub Actions context.
       - uses: SonarSource/sonarqube-scan-action@v6
-        with:
-          args: >
-            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }}
-            -Dsonar.pullrequest.branch=${{ github.head_ref }}
-            -Dsonar.pullrequest.base=${{ github.base_ref }}
-            -Dsonar.python.coverage.reportPaths=coverage.xml
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
@@ -63,7 +58,7 @@ jobs:
         if: always()
         run: |
           # Fetch metrics from API
-          RESPONSE=$(curl -s -u "${{ secrets.SONAR_TOKEN }}:" "${{ secrets.SONAR_HOST_URL }}/api/measures/component?component=voltricx&metricKeys=coverage,alert_status,bugs,vulnerabilities,code_smells")
+          RESPONSE=$(curl -s -u "${{ secrets.SONAR_TOKEN }}:" "${{ secrets.SONAR_HOST_URL }}/api/measures/component?component=RevvLabs_voltricx&metricKeys=coverage,alert_status,bugs,vulnerabilities,code_smells")
 
           # Extract values
           STATUS=$(echo "$RESPONSE" | jq -r '.component.measures[] | select(.metric=="alert_status") | .value' || echo "UNKNOWN")
