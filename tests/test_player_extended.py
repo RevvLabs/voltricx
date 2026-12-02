@@ -344,12 +344,11 @@ async def test_play_updates_history():
         sourceName="youtube",
     )
     t = Playable(encoded="enc_h", info=info)
-    # Pre-populate history so the falsy-check passes (empty queue is falsy)
-    existing = Playable(encoded="enc_prev", info=info)
-    p.queue.history.put(existing)
-    assert len(p.queue.history._items) == 1
+    # An empty history (falsy Queue) must still record the first played track.
+    assert len(p.queue.history._items) == 0
     await p.play(t, add_history=True)
-    # Should now have 2 items in history (existing + newly played)
+    assert list(p.queue.history._items) == [t]
+    await p.play(Playable(encoded="enc_next", info=info), add_history=True)
     assert len(p.queue.history._items) == 2
 
 

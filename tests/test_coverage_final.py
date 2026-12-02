@@ -255,7 +255,7 @@ async def test_player_disconnect_and_move():
         await p._do_recommendation()
 
     p._autoplay = AutoPlayMode.enabled
-    with patch.object(p, "_get_recommendation_seeds", return_value=[track]):
+    with patch.object(p, "_pick_seeds", return_value=[track]):
         with patch.object(Pool, "fetch_tracks", AsyncMock(return_value=[track])):
             await p._do_recommendation()
 
