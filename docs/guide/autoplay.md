@@ -14,7 +14,7 @@ There are three autoplay modes controlled via `player.autoplay`:
 | Mode | Enum | Behavior |
 |------|------|----------|
 | `partial` | `AutoPlayMode.partial` | *(Default)* Plays through the queue normally; does NOT auto-recommend new tracks |
-| `enabled` | `AutoPlayMode.enabled` | Actively fetches YouTube radio-based recommendations when the queue is empty |
+| `enabled` | `AutoPlayMode.enabled` | Actively fetches recommendations (Spotify, Deezer, YouTube) when the queue is empty |
 | `disabled` | `AutoPlayMode.disabled` | Stops completely when the queue is empty |
 
 ```python
@@ -50,11 +50,26 @@ async def autoplay(ctx: commands.Context, mode: str = "partial"):
 
 When `autoplay` is `enabled` and the queue is empty, Voltricx:
 
-1. **Checks HyperCache L2** for a random cached track (fastest path, zero API call)
-2. **Builds seed tracks** from play history, `auto_queue`, and the current track — weighted by recency
-3. **Fetches a YouTube Radio playlist** (`/watch?v=ID&list=RDID`) based on the best seed track
-4. **Populates `auto_queue`** with up to `_auto_cutoff` tracks (default: 20), skipping duplicates
-5. **Plays the next track** from `auto_queue`
+1. **Plays from the buffer** if `auto_queue` already holds more than `_auto_cutoff` tracks (no search).
+2. **Draws 5 seed tracks at random** from the 20 most relevant candidates: the current track, recent
+   history (newest first), then upcoming `auto_queue` tracks. Newer tracks are more likely to be
+   drawn. A seed rests until 25 newer seeds have been used, so the mix keeps moving.
+3. **Builds one query per source** among the seeds and runs them concurrently:
+
+    | Seed source | Query | Requires |
+    |-------------|-------|----------|
+    | Spotify | `sprec:seed_tracks=ID1,ID2,ID3` | LavaSrc plugin |
+    | Deezer | `dzrec:ID` | LavaSrc plugin |
+    | YouTube / YouTube Music | `https://www.youtube.com/watch?v=ID&list=RDID` | YouTube source |
+
+4. **Falls back to a text search** (`"title author"`) if those queries return nothing, e.g. for
+   SoundCloud seeds or a node without LavaSrc.
+5. **Fills `auto_queue`** with up to `_auto_cutoff` tracks (default: 20), taking results from each
+   source in turn so no source crowds out the others. Anything still queued, playing, or among the
+   last 50 tracks played is skipped.
+6. **Plays the next track** from `auto_queue`. Played recommendations are kept in
+   `auto_queue.history` (last 100) for de-duplication.
+7. **Uses HyperCache as a last resort** if no recommendation was found (see below).
 
 ---
 
@@ -74,7 +89,7 @@ This is useful for warming up the auto_queue **before** the current track ends.
 
 ```python
 player._auto_cutoff = 20    # Max tracks held in auto_queue at once
-player._auto_weight = 3     # History weighting factor for seed selection
+player._auto_weight = 3     # Higher = seeds drawn from further back in history
 ```
 
 ---
@@ -103,11 +118,11 @@ if track.recommended:
 
 ## HyperCache Integration
 
-When `autoplay = enabled`, Voltricx first checks HyperCache L2 for a random cached track. This means:
+When `autoplay = enabled` and the recommendation queries find nothing new, Voltricx plays a random
+track from HyperCache L2 instead of going idle. Tracks the listeners just heard are skipped. This means:
 
-- If users have recently searched for tracks, those become candidates for autoplay
-- Zero Lavalink API calls for the most common autoplay scenario
-- The more your bot is used, the better the autoplay becomes
+- Recently searched tracks keep the music going even when recommendation sources are unavailable
+- No extra Lavalink request for this fallback
 
 Enable caching when connecting the Pool:
 

@@ -26,6 +26,9 @@ import asyncio
 import logging
 import secrets
 import time
+from collections import deque
+from collections.abc import Callable
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, cast
 
 import discord
@@ -68,6 +71,33 @@ except ImportError:
     davey = None
 
 logger = logging.getLogger(__name__)
+
+# --- AutoPlay tuning ---
+# Played recommendations kept in ``auto_queue.history``.
+_AUTO_HISTORY_LIMIT = 100
+# Tracks played this recently (across both histories) are never recommended again.
+_RECENTLY_HEARD_WINDOW = 50
+# How many recent/upcoming tracks are considered as seeds, and how many are drawn per refill.
+_SEED_POOL_SIZE = 20
+_SEEDS_PER_REFILL = 5
+# A seed rests until this many newer seeds have been used.
+_SEED_COOLDOWN = 25
+
+_RNG = secrets.SystemRandom()
+
+
+def _youtube_mix(ids: list[str]) -> str:
+    return f"https://www.youtube.com/watch?v={ids[0]}&list=RD{ids[0]}"
+
+
+# Track source -> (max seeds per query, query builder).
+# ``sprec:`` / ``dzrec:`` are LavaSrc search prefixes; the YouTube "RD" list is its radio mix.
+_RECOMMENDERS: dict[str, tuple[int, Callable[[list[str]], str]]] = {
+    "spotify": (3, lambda ids: f"sprec:seed_tracks={','.join(ids)}"),
+    "deezer": (1, lambda ids: f"dzrec:{ids[0]}"),
+    "youtube": (1, _youtube_mix),
+    "youtubemusic": (1, _youtube_mix),
+}
 
 
 class Player(discord.VoiceProtocol):
@@ -131,6 +161,8 @@ class Player(discord.VoiceProtocol):
         self._auto_cutoff: int = 20
         self._auto_weight: int = 3
         self._auto_lock: asyncio.Lock = asyncio.Lock()
+        # Identifiers recently used as recommendation seeds (see _SEED_COOLDOWN).
+        self._seed_cooldown: deque[str] = deque(maxlen=_SEED_COOLDOWN)
         self._error_count: int = 0
 
         self._inactive_channel_limit: int | None = None
@@ -483,7 +515,7 @@ class Player(discord.VoiceProtocol):
             self._volume = original_vol
             raise
 
-        if add_history and self.queue.history:
+        if add_history and self.queue.history is not None:
             self.queue.history.put(track)
 
         if populate:
@@ -620,52 +652,134 @@ class Player(discord.VoiceProtocol):
 
     # --- Recommendations & AutoPlay ---
 
-    def _get_recommendation_seeds(self, populate_track: Playable | None) -> list[Playable]:
-        weighted_history = list(self.queue.history) if self.queue.history else []
-        weighted_history = weighted_history[: max(5, 5 * self._auto_weight)]
-        weighted_upcoming = list(self.auto_queue)[: max(3, int(5 * self._auto_weight / 3))]
-        choices = weighted_history + weighted_upcoming + [self.current]
+    def _recently_heard(self) -> tuple[set[str], set[str]]:
+        """Identifiers and encoded strings AutoPlay must not recommend again.
 
-        seeds = [t for t in choices if t is not None]
-        secrets.SystemRandom().shuffle(seeds)
-        if populate_track:
-            seeds.insert(0, populate_track)
+        Everything still queued, the current track, and the last
+        ``_RECENTLY_HEARD_WINDOW`` tracks played from either queue.
+        """
+        played: list[Playable] = []
+        if self.queue.history is not None:
+            played += list(self.queue.history)
+        if self.auto_queue.history is not None:
+            played += list(self.auto_queue.history)
+
+        tracks = [*self.queue, *self.auto_queue, *played[-_RECENTLY_HEARD_WINDOW:]]
+        if self._current is not None:
+            tracks.append(self._current)
+        return {t.identifier for t in tracks}, {t.encoded for t in tracks}
+
+    async def _play_recommended(self, track: Playable) -> None:
+        """Play an AutoPlay track, recording it in the (bounded) auto-queue history."""
+        history = self.auto_queue.history
+        if history is not None:
+            history.put(track)
+            while len(history) > _AUTO_HISTORY_LIMIT:
+                history._items.popleft()
+        await self.play(track, add_history=False)
+
+    def _seed_candidates(self) -> list[Playable]:
+        """Unique tracks that can seed recommendations, most relevant first.
+
+        Order: the current track, what was played most recently, then the
+        start of the auto-queue (where the mix is heading).
+        """
+        history = list(self.queue.history) if self.queue.history is not None else []
+        ordered = [self._current, *reversed(history), *self.auto_queue]
+
+        seen: set[str] = set()
+        candidates: list[Playable] = []
+        for track in ordered:
+            if track is None or track.identifier in seen:
+                continue
+            seen.add(track.identifier)
+            candidates.append(track)
+            if len(candidates) >= _SEED_POOL_SIZE:
+                break
+        return candidates
+
+    def _pick_seeds(self, populate_track: Playable | None) -> list[Playable]:
+        """Draw seeds at random, favouring recent tracks and resting recently used ones.
+
+        Each candidate gets weight ``1 / (1 + rank / _auto_weight)``: a larger
+        ``_auto_weight`` spreads picks further back into history. Sampling is
+        weighted and without replacement (Efraimidis-Spirakis keys).
+        """
+        candidates = self._seed_candidates()
+        rested = [t for t in candidates if t.identifier not in self._seed_cooldown]
+        pool = rested or candidates  # never starve when everything is cooling down
+
+        weight_scale = max(self._auto_weight, 1)
+        keyed = [
+            (_RNG.random() ** (1 + rank / weight_scale), track) for rank, track in enumerate(pool)
+        ]
+        keyed.sort(key=lambda item: item[0], reverse=True)
+        seeds = [track for _, track in keyed[:_SEEDS_PER_REFILL]]
+
+        if populate_track is not None:
+            seeds = [
+                populate_track,
+                *(t for t in seeds if t.identifier != populate_track.identifier),
+            ]
         return seeds
 
-    def _build_recommendation_query(self, seeds: list[Playable]) -> str:
-        """Build a Lavalink search query from the first recommendation seed."""
-        seed = seeds[0]
-        if seed.identifier.isdigit():
-            # Numeric ID (e.g. Deezer) — YouTube RD links won't work; fall back to text.
-            return f"{seed.title} {seed.author}"
-        return f"https://www.youtube.com/watch?v={seed.identifier}&list=RD{seed.identifier}"
+    def _build_recommendation_queries(self, seeds: list[Playable]) -> list[str]:
+        """Turn seeds into one query per source listed in ``_RECOMMENDERS``.
 
-    async def _fill_auto_queue(
-        self, query: str, limit: int, populate_track: Playable | None
-    ) -> None:
-        """Fetch tracks from Pool and populate the auto-queue up to *limit* items."""
+        Sources without an entry get no query; ``_do_recommendation`` then
+        falls back to a text search.
+        """
+        by_source: dict[str, list[str]] = {}
+        for seed in seeds:
+            if seed.source in _RECOMMENDERS:
+                by_source.setdefault(seed.source, []).append(seed.identifier)
+
+        queries: list[str] = []
+        for source, ids in by_source.items():
+            max_seeds, build = _RECOMMENDERS[source]
+            used = ids[:max_seeds]
+            queries.append(build(used))
+            self._seed_cooldown.extend(used)
+        return queries
+
+    async def _search_recommendations(self, query: str) -> list[Playable]:
+        """Run one recommendation query; any failure yields no tracks."""
         from .pool import Pool
 
         try:
-            results = await Pool.fetch_tracks(query, node=self._node)
-            tracks = results.tracks if isinstance(results, Playlist) else results
-            added = 0
-            for track in tracks:
-                in_history = self.queue.history and track in self.queue.history._items
-                if in_history or track in self.queue._items:
-                    continue
-                track.recommended = True
-                self.auto_queue.put(track)
-                added += 1
-                if added >= limit:
-                    break
-
-            if not self.current and not populate_track and self.auto_queue:
-                next_t = self.auto_queue.get()
-                await self.play(next_t, add_history=False)
+            result = await Pool.fetch_tracks(query, node=self._node)
         except Exception as e:  # pylint: disable=broad-exception-caught
             if voltricx_logger.enabled:
-                voltricx_logger.error(f"Recommendation failed: {e}")
+                voltricx_logger.debug(f"AutoPlay query failed ({query}): {e}")
+            return []
+        if isinstance(result, Playlist):
+            return list(result.tracks)
+        return list(result or [])
+
+    async def _fill_auto_queue(self, queries: list[str], fallback: str | None, limit: int) -> int:
+        """Search all queries concurrently and add up to *limit* new tracks to the auto-queue.
+
+        Results are interleaved source by source, so one source cannot crowd
+        out the others while each keeps its own relevance order.
+        """
+        results = await asyncio.gather(*(self._search_recommendations(q) for q in queries))
+        candidates = [t for group in zip_longest(*results) for t in group if t is not None]
+        if not candidates and fallback:
+            candidates = await self._search_recommendations(fallback)
+
+        heard_ids, heard_encoded = self._recently_heard()
+        added = 0
+        for track in candidates:
+            if added >= limit:
+                break
+            if track.identifier in heard_ids or track.encoded in heard_encoded:
+                continue
+            heard_ids.add(track.identifier)
+            heard_encoded.add(track.encoded)
+            # Playable is frozen; the copy also keeps cached search results unmarked.
+            self.auto_queue.put(track.model_copy(update={"recommended": True}))
+            added += 1
+        return added
 
     async def _do_recommendation(
         self,
@@ -675,31 +789,47 @@ class Player(discord.VoiceProtocol):
         if not self._guild:
             return
 
-        # Tier 1: Cache-based Autoplay (User Requested)
-        if self._autoplay is AutoPlayMode.enabled and not populate_track:
-            from .pool import Pool
+        # Enough buffered recommendations: play the next one without searching.
+        if len(self.auto_queue) > self._auto_cutoff and not populate_track:
+            await self._play_recommended(self.auto_queue.get())
+            return
 
-            track = Pool.get_random_cached_track()
-            if track:
+        seeds = self._pick_seeds(populate_track)
+        queries = self._build_recommendation_queries(seeds)
+        fallback = f"{seeds[0].title} {seeds[0].author}" if seeds else None
+        if fallback and not queries:
+            self._seed_cooldown.append(seeds[0].identifier)
+
+        added = 0
+        if queries or fallback:
+            added = await self._fill_auto_queue(
+                queries, fallback, max_population or self._auto_cutoff
+            )
+        if voltricx_logger.enabled:
+            voltricx_logger.player(f"AutoPlay added {added} tracks to the auto-queue.")
+
+        if populate_track is not None or self._current is not None:
+            return
+
+        if self.auto_queue:
+            await self._play_recommended(self.auto_queue.get())
+            return
+
+        # Last resort: a random track from the search cache that wasn't just heard.
+        from .pool import Pool
+
+        cached = Pool.get_random_cached_track()
+        if cached is not None:
+            heard_ids, heard_encoded = self._recently_heard()
+            if cached.identifier not in heard_ids and cached.encoded not in heard_encoded:
                 if voltricx_logger.enabled:
                     voltricx_logger.player(
-                        f"Autoplay (Cache): Picking random track '{track.title}'"
+                        f"Autoplay (Cache): Picking random track '{cached.title}'"
                     )
-                await self.play(track, add_history=False)
+                await self._play_recommended(cached)
                 return
 
-        limit = max_population or self._auto_cutoff
-        if len(self.auto_queue) > self._auto_cutoff and not populate_track:
-            track = self.auto_queue.get()
-            await self.play(track, add_history=False)
-            return
-
-        seeds = self._get_recommendation_seeds(populate_track)
-        if not seeds:
-            return
-
-        query = self._build_recommendation_query(seeds)
-        await self._fill_auto_queue(query, limit, populate_track)
+        self._start_inactivity_check()
 
     # --- Inactivity Logic ---
 
